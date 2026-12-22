@@ -102,6 +102,7 @@ def main():
     HTML.write_text(html, encoding="utf-8")
     print(f"{len(rows)} ตู้ ({sum(r['k']=='P' for r in rows)} ยังไม่รับ, {sum(r['k']=='R' for r in rows)} ยังไม่คืน)"
           f" จาก {len({r['bl'] for r in rows})} B/L ณ {payload['asof']}")
+    return len(failed)
 
 
 REPO_URL = "https://github.com/sa2530/Check-Dem"
@@ -143,13 +144,13 @@ def push_to_github():
     def git(*a):
         return subprocess.run(["git", *a], cwd=HERE, env=env, capture_output=True, text=True, timeout=120)
     if not (HERE / ".git").exists():
-        print("ข้าม push: ไม่ใช่โฟลเดอร์ git"); return
+        print("ข้าม push: ไม่ใช่โฟลเดอร์ git"); return "ไม่ใช่โฟลเดอร์ git"
     # ห้าม push หน้าที่ไม่ได้เข้ารหัสเด็ดขาด (มีชื่อลูกค้าและยอดเงินจริง)
     if not encrypt_public():
-        print("ข้าม push: ยังไม่ได้เข้ารหัสหน้า index.html"); return
+        print("ข้าม push: ยังไม่ได้เข้ารหัสหน้า index.html"); return "เข้ารหัสหน้าเว็บไม่สำเร็จ (ดูรหัสผ่านใน dashboard.pw)"
     txt = PUBLIC_HTML.read_text(encoding="utf-8")
     if "ENCRYPTED_DASHBOARD" not in txt or "PORTAL_DATA" in txt or '"rows":' in txt or '"bls":' in txt:
-        print("ข้าม push: index.html ดูเหมือนไม่ได้เข้ารหัส"); return
+        print("ข้าม push: index.html ดูเหมือนไม่ได้เข้ารหัส"); return "ตรวจพบว่าหน้าเว็บไม่ได้เข้ารหัส จึงไม่ push"
     try:
         git("add", "index.html")
         if git("diff", "--cached", "--quiet").returncode == 0:
@@ -157,8 +158,52 @@ def push_to_github():
         c = git("commit", "-q", "-m", "Daily data refresh " + datetime.date.today().isoformat())
         p = git("push", "origin", "main")
         print("push:", "สำเร็จ" if p.returncode == 0 else "ล้มเหลว " + (p.stderr or c.stderr).strip()[-300:], flush=True)
+        if p.returncode != 0:
+            return "push ขึ้น GitHub ไม่สำเร็จ"
     except Exception as e:
         print("push ล้มเหลว:", e, flush=True)
+        return "push ขึ้น GitHub ไม่สำเร็จ: " + str(e)[:80]
+    return None
+
+
+def notify(title, msg):
+    """แจ้งเตือนบนหน้าจอ Windows (toast) ถ้าไม่ได้ใช้ข้อความป๊อปอัป ไม่ทำให้งานล้มเหลวถ้าแจ้งไม่ได้"""
+    import subprocess, os
+    from xml.sax.saxutils import escape
+    xml = ('<toast scenario="reminder"><visual><binding template="ToastGeneric"><text>' + escape(title) + '</text><text>'
+           + escape(msg) + '</text></binding></visual><actions><action activationType="system" arguments="dismiss" content="ปิด"/></actions>'
+           '<audio src="ms-winsoundevent:Notification.Default"/></toast>')
+    ps = ("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null; "
+          "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] | Out-Null; "
+          "$x = New-Object Windows.Data.Xml.Dom.XmlDocument; $x.LoadXml($env:TOAST_XML); "
+          "$n = [Windows.UI.Notifications.ToastNotification]::new($x); "
+          "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
+          "'{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($n)")
+    env = dict(os.environ, TOAST_XML=xml, TOAST_TITLE=title, TOAST_MSG=msg)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], env=env, capture_output=True, text=True,
+                           timeout=60, creationflags=flags)
+        if r.returncode == 0:
+            return True
+    except Exception:
+        pass
+    try:  # สำรอง: กล่องข้อความ (ไม่รอให้กดปิด)
+        fb = ("Add-Type -AssemblyName System.Windows.Forms; "
+              "[System.Windows.Forms.MessageBox]::Show($env:TOAST_MSG, $env:TOAST_TITLE) | Out-Null")
+        subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", fb], env=env, creationflags=flags)
+        return True
+    except Exception:
+        return False
+
+
+def write_status(ok, text):
+    try:
+        (HERE / "last_status.txt").write_text(
+            datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S") + (" สำเร็จ" if ok else " มีปัญหา") + "\n" + text + "\n",
+            encoding="utf-8")
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":
@@ -166,14 +211,29 @@ if __name__ == "__main__":
         log = open(HERE / "refresh.log", "a", encoding="utf-8", buffering=1)
         sys.stdout = sys.stderr = log
     print("=== เริ่ม", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), flush=True)
+    problems = []
     try:
-        main()
+        nfail = main()
         print("=== สำเร็จ", datetime.datetime.now().strftime("%H:%M:%S"), flush=True)
-        push_to_github()  # ไม่ทำให้งานล้มเหลวถ้า push ไม่ผ่าน (ข้อมูลบนเครื่องอัปเดตแล้ว)
-    except SystemExit:
+        if nfail:
+            problems.append("ดึงรายละเอียดตู้ไม่ครบ " + str(nfail) + " B/L (ข้อมูลบางตู้อาจขาด)")
+        err = push_to_github()  # ไม่ทำให้งานล้มเหลวถ้า push ไม่ผ่าน (ข้อมูลบนเครื่องอัปเดตแล้ว)
+        if err:
+            problems.append(err)
+    except SystemExit as e:
+        problems.append("หยุดทำงาน: " + str(e.code)[:100])
+        write_status(False, "; ".join(problems)); notify("อัปเดต Dashboard HEUNG A ไม่สำเร็จ", "; ".join(problems) + " ดู refresh.log")
         raise
     except Exception as e:
         import traceback
         traceback.print_exc()
         print("=== ล้มเหลว (ข้อมูลเดิมยังอยู่ ไม่ถูกเขียนทับ):", e, flush=True)
+        msg = "ดึงข้อมูลจาก portal ไม่สำเร็จ (" + type(e).__name__ + ") ข้อมูลบนเว็บยังเป็นของเดิม ตรวจเน็ต/VPN แล้วกดปุ่มอัปเดตบนเดสก์ท็อป"
+        write_status(False, msg); notify("อัปเดต Dashboard HEUNG A ไม่สำเร็จ", msg)
         sys.exit(1)
+    if problems:
+        msg = "; ".join(problems) + " (ดู refresh.log)"
+        print("=== มีปัญหา:", msg, flush=True)
+        write_status(False, msg); notify("อัปเดต Dashboard HEUNG A มีปัญหา", msg)
+    else:
+        write_status(True, "ดึงข้อมูลและ push ขึ้นเว็บเรียบร้อย")
