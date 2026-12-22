@@ -1,6 +1,6 @@
 # ดึงข้อมูลตู้ขาเข้าจาก SVMS portal API แล้วใส่ลงใน index.html (ระหว่าง PORTAL_DATA)
 # ใช้: python refresh_portal_data.py   (ต้องมีชุด API ที่ C:\Users\HAL-USER\SinokorAPI\Thailand_HEUNG-A)
-import sys, json, re, datetime, pathlib
+import sys, json, re, datetime, pathlib, time
 sys.path.insert(0, r"C:\Users\HAL-USER\SinokorAPI\Thailand_HEUNG-A")
 from ovs_more import client
 
@@ -53,10 +53,18 @@ def main():
     failed = []
     all_bl = sorted({r["bl"] for r in rows})
     for i, bl in enumerate(all_bl, 1):
-        try:
-            data = api.call("bl info", {"P_BL_NO": bl}, raw=True)["data"]
-        except Exception as e:  # ไม่มีสิทธิ์ / ล้มเหลว -> ใช้เฉพาะตู้ในรายงาน
+        data = None; last_err = ""
+        for attempt in range(1, 5):  # ลองซ้ำเมื่อ API ล้มเหลวชั่วคราว (รอนานขึ้นทุกครั้ง)
+            try:
+                data = api.call("bl info", {"P_BL_NO": bl}, raw=True)["data"]
+                break
+            except Exception as e:
+                last_err = type(e).__name__ + ": " + str(e)[:120]
+                time.sleep(2 * attempt)
+        if data is None:  # ไม่มีสิทธิ์ / ล้มเหลวจริง -> ใช้เฉพาะตู้ในรายงาน
             failed.append(bl)
+            if len(failed) <= 3:
+                print("bl info ล้มเหลว", bl, last_err, flush=True)
             continue
         hdr = (data.get("R_HEADER") or [{}])[0]
         conts = {}
